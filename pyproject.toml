@@ -1,9 +1,24 @@
 [project]
 name = "kpassh"
-version = "0.2.0"
-description = "Terminal TUI for browsing KeePass databases and managing SSH keys"
+version = "0.3.0"
+description = "Terminal TUI, CLI, and MCP server for KeePass (KDBX) databases, SSH keys, and runtime secret injection"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Jiho Andrew Lee", email = "search5@gmail.com" }]
+keywords = ["keepass", "kdbx", "ssh-agent", "mcp", "cli", "tui", "secrets"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Utilities",
+]
 requires-python = ">=3.10"
 dependencies = [
     "appdirs>=1.4.4",
@@ -15,6 +30,11 @@ dependencies = [
     "textual>=0.80.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/search5/keepass-cli"
+Repository = "https://github.com/search5/keepass-cli"
+Issues = "https://github.com/search5/keepass-cli/issues"
+
 [project.scripts]
 kpassh = "kpassh.main:main"
 kpassh-db = "kpassh.db:main"
@@ -23,12 +43,12 @@ kpassh-mcp = "kpassh.mcp_server:main"
 install-kpassh-mcp = "kpassh.install_mcp:main"
 
 [tool.setuptools.package-data]
-kpassh = ["database.kdbx", "locale/*/LC_MESSAGES/*.mo"]
+kpassh = ["locale/*/LC_MESSAGES/*.mo"]
 
 [tool.setuptools.packages.find]
 include = ["kpassh"]
 exclude = []
 
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
