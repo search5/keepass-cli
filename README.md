@@ -19,8 +19,8 @@ uv tool install .
 
 ### Requirements
 
-- Python >= 3.9
-- Dependencies: `pykeepass`, `textual`, `cryptography`, `bcrypt`, `appdirs`
+- Python >= 3.10
+- Dependencies: `pykeepass`, `textual`, `rich`, `mcp`, `cryptography`, `bcrypt`, `appdirs`
 - Clipboard: one of `wl-copy` (Wayland), `xclip`, or `xsel` (X11)
 
 ## Setup
@@ -94,6 +94,39 @@ kpassh-db push -i edited.kdbx     # specify input filename
 kpassh-db pull/push -f            # overwrite if destination already exists
 ```
 
+### Non-interactive CLI (`kpassh-cli`)
+
+Query KeePass entries or inject secrets into child processes at runtime without exposing passwords in shell history:
+
+```bash
+kpassh-cli groups
+kpassh-cli entries -g DB-Dev
+kpassh-cli search app
+kpassh-cli get '[app] Writer' --field username
+
+# Inject password at runtime via env/args with automatic output redaction
+kpassh-cli exec '[app] Writer' \
+  -e MYSQL_PWD='{{password}}' \
+  -- mysql -h '{{host}}' -u '{{username}}' -e 'SHOW TABLES;'
+```
+
+Supported placeholders: `{{password}}`, `{{username}}`, `{{host}}`, `{{url}}`, `{{title}}`, `{{notes}}`, `{{custom.<key>}}`.
+
+### MCP server for AI agents (`kpassh-mcp`)
+
+Exposes KeePass entries to MCP clients (such as Claude Code) without leaking plaintext passwords into the LLM context:
+
+- `get_entry` / `search_entries` redact the `password` field (`[REDACTED]`).
+- `get_field` blocks direct `password` retrieval.
+- `exec_with_secret` injects secrets at execution time, redacts raw/URL-encoded/Base64 secret variants and credential patterns (`private-key`, `auth-header`, optional `jwt`/`email`/`ip-address` presets and custom regexes), fails closed on oversized or binary output, and writes `0600` audit logs to `audit.log` in the app data directory.
+- Optional allowlist: set `KPASSH_ALLOWED_COMMANDS=mysql,psql,redis-cli,curl` to restrict permitted executables.
+
+#### Register with Claude Code
+
+```bash
+KDBX_PASSWORD='master-password' install-kpassh-mcp
+```
+
 ## Project structure
 
 ```
@@ -101,13 +134,16 @@ kpassh/
   __init__.py
   main.py          # TUI viewer (Textual)
   ssh_agent.py     # SSH agent socket protocol, key parsing and fingerprinting
+  cli.py           # Non-interactive CLI and secret-injecting exec wrapper
+  executor.py      # Runtime secret injection, fail-closed response masking, audit log
+  mcp_server.py    # MCP server with password redaction and exec_with_secret
+  install_mcp.py   # MCP server installer for Claude Code
   db.py            # Database file management CLI
   i18n.py          # Internationalization (gettext, auto-detects OS locale)
   locale/
     ko/LC_MESSAGES/
       kpassh.po   # Korean translations source
       kpassh.mo   # compiled catalog
-  database.kdbx    # bundled default database
 ```
 
 ## License
