@@ -1,6 +1,6 @@
 [project]
 name = "kpassh"
-version = "0.3.0"
+version = "0.3.1"
 description = "Terminal TUI, CLI, and MCP server for KeePass (KDBX) databases, SSH keys, and runtime secret injection"
 readme = "README.md"
 license = "BSD-3-Clause"
