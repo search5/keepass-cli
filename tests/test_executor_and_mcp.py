@@ -16,6 +16,9 @@ from urllib.parse import quote
 from kpassh import mcp_server
 from kpassh.executor import (
     ALLOWED_COMMANDS_ENV,
+    DENIED_ARGS_ENV,
+    DENIED_COMMANDS_ENV,
+    DENIED_ENV_VARS_ENV,
     REDACTED,
     MaskingError,
     exec_with_entry,
@@ -40,7 +43,54 @@ def _make_entry(**overrides):
     return SimpleNamespace(**defaults)
 
 
+def _disable_default_denylists(test: unittest.TestCase) -> None:
+    """Most tests run a Python child with secrets on purpose; switch the built-in denylists off."""
+    patcher = patch.dict(os.environ, {DENIED_COMMANDS_ENV: "", DENIED_ARGS_ENV: "", DENIED_ENV_VARS_ENV: ""})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class ExecutorTests(unittest.TestCase):
+    def setUp(self):
+        _disable_default_denylists(self)
+
+    def test_default_denylists_apply_when_env_unset(self):
+        entry = _make_entry()
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "audit.log"
+            fake_mysql = Path(tmp) / "mysql"
+            fake_mysql.write_bytes(Path("/usr/bin/true").read_bytes())
+            fake_mysql.chmod(0o700)
+            pw = {"MYSQL_PWD": "{{password}}"}
+            for key in (DENIED_COMMANDS_ENV, DENIED_ARGS_ENV, DENIED_ENV_VARS_ENV):
+                os.environ.pop(key, None)
+
+            # 비밀번호 자리표시자가 있으면 기본 목록으로 막힌다.
+            for kwargs in (
+                dict(command=["echo", "{{password}}"]),
+                dict(command=["/bin/sh", "-c", "true"], env=pw),
+                dict(command=[sys.executable, "-c", "pass"], env=pw),
+                dict(command=[str(fake_mysql), "--system-command"], env=pw),
+                dict(command=[str(fake_mysql)], env={**pw, "DYLD_INSERT_LIBRARIES": "/tmp/x.dylib"}),
+                dict(command=[str(fake_mysql)], env={**pw, "PSQLRC": "/tmp/rc"}),
+                dict(command=["fold", "-w1"], stdin="{{password}}"),
+            ):
+                with self.assertRaises(PermissionError, msg=kwargs):
+                    exec_with_entry(entry, audit_log_path=audit_path, **kwargs)
+
+            # 자리표시자가 없으면 기본 목록의 명령도 실행된다.
+            for cmd in (["echo", "hi"], ["/bin/sh", "-c", "true"], [sys.executable, "-c", "pass"]):
+                self.assertEqual(exec_with_entry(entry, command=cmd, audit_log_path=audit_path)["returncode"], 0, cmd)
+            self.assertEqual(exec_with_entry(entry, command=[str(fake_mysql)], env=pw,
+                                             audit_log_path=audit_path)["returncode"], 0)
+            # 값 없는 --skip-x 는 끄는 쪽이라 기본 목록에서도 허용된다.
+            self.assertEqual(exec_with_entry(entry, command=[str(fake_mysql), "--skip-system-command"], env=pw,
+                                             audit_log_path=audit_path)["returncode"], 0)
+            # 빈 값으로 설정하면 그 검사만 꺼진다.
+            with patch.dict(os.environ, {DENIED_COMMANDS_ENV: ""}):
+                self.assertEqual(exec_with_entry(entry, command=["echo", "{{password}}"],
+                                                 audit_log_path=audit_path)["returncode"], 0)
+
     def test_resolve_single_entry_rejects_ambiguous_and_allows_exact_title(self):
         dev = _make_entry(title="[app] Writer", group=SimpleNamespace(name="DB-Dev"))
         prod = _make_entry(title="[app] Writer Prod", group=SimpleNamespace(name="DB-Prod"))
@@ -168,6 +218,132 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual(lines[1]["error"], "command_not_allowed")
             self.assertTrue(lines[2]["error"].startswith("os_error:"))
 
+    def test_exec_denied_commands_blocks_by_name_glob_and_symlink(self):
+        entry = _make_entry()
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "audit.log"
+            # 이름이 다른 심볼릭 링크로 감싸도 실제 대상 이름(python*)으로 막혀야 한다.
+            alias = Path(tmp) / "harmless-tool"
+            alias.symlink_to(Path(sys.executable).resolve())
+            # 아무 이름의 스크립트도 #! 실행기(sh, env python3)로 판정해야 한다.
+            sh_script = Path(tmp) / "report-tool"
+            sh_script.write_text("#!/bin/sh\necho \"$PW\"\n", encoding="utf-8")
+            sh_script.chmod(0o700)
+            env_script = Path(tmp) / "other-tool"
+            env_script.write_text("#!/usr/bin/env -S python3 -u\nprint(1)\n", encoding="utf-8")
+            env_script.chmod(0o700)
+
+            with patch.dict(os.environ, {DENIED_COMMANDS_ENV: "sh,python*"}):
+                for script in (sh_script, env_script):
+                    with self.assertRaises(PermissionError, msg=script):
+                        exec_with_entry(entry, command=[str(script)], env={"PW": "{{password}}"},
+                                        audit_log_path=Path(tmp) / "audit-shebang.log")
+
+            with patch.dict(os.environ, {DENIED_COMMANDS_ENV: "echo, cat ,tee,python*"}):
+                # 비밀값 자리표시자가 command / env / stdin 어디에 있든 막힌다.
+                denied = [
+                    dict(command=["echo", "{{password}}"]),
+                    dict(command=["/bin/cat"], stdin="{{password}}"),
+                    dict(command=[sys.executable, "-c", "pass"], env={"PW": "{{password}}"}),
+                    dict(command=[str(alias), "-c", "pass"], env={"TOK": "{{custom.token}}"}),
+                ]
+                for kwargs in denied:
+                    with self.assertRaises(PermissionError, msg=kwargs):
+                        exec_with_entry(entry, audit_log_path=audit_path, **kwargs)
+
+                # 비밀값 자리표시자가 없으면(또는 username 같은 비밀 아닌 값만 쓰면) 목록에 있어도 실행된다.
+                result = exec_with_entry(entry, command=["echo", "{{username}}"], audit_log_path=audit_path)
+                self.assertEqual(result["returncode"], 0)
+                # 목록에 없는 명령은 비밀값을 받아도 실행된다.
+                result = exec_with_entry(
+                    entry, command=["/usr/bin/true"], env={"PW": "{{password}}"}, audit_log_path=audit_path
+                )
+                self.assertEqual(result["returncode"], 0)
+
+            lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([l.get("error") for l in lines[:4]], ["command_denied"] * 4)
+            self.assertNotIn("error", lines[4])
+            self.assertNotIn("error", lines[5])
+
+    def test_exec_denied_args_and_env_normalized_only_with_secret(self):
+        entry = _make_entry()
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "audit.log"
+            # mysql 대신 이름이 mysql 인 가짜 실행 파일로 규칙 매칭만 검증한다.
+            fake_mysql = Path(tmp) / "mysql"
+            fake_mysql.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_mysql.chmod(0o700)
+            m = str(fake_mysql)
+            pw = {"MYSQL_PWD": "{{password}}"}
+            rules = {
+                DENIED_ARGS_ENV: "mysql*:system-command,plugin-dir,default-auth,defaults-*file",
+                DENIED_ENV_VARS_ENV: "DYLD_*,LD_*,HOME,MYSQL_HOME,LIBMYSQL_*",
+            }
+            with patch.dict(os.environ, rules):
+                denied = [
+                    dict(command=[m, "--system-command"], env=pw),
+                    dict(command=[m, "--system_command=1"], env=pw),
+                    dict(command=[m, "--loose-enable-system-command"], env=pw),
+                    dict(command=[m, "--skip-system-command=0"], env=pw),
+                    dict(command=[m, "--plugin-dir", "/tmp"], env=pw),
+                    dict(command=[m, "--defaults-extra-file=/tmp/x.cnf"], env=pw),
+                    dict(command=[m, "-e", "SELECT 1"], env={**pw, "DYLD_INSERT_LIBRARIES": "/tmp/x.dylib"}),
+                    dict(command=[m, "-e", "SELECT 1"], env={**pw, "HOME": "/tmp"}),
+                ]
+                for kwargs in denied:
+                    with self.assertRaises(PermissionError, msg=kwargs):
+                        exec_with_entry(entry, audit_log_path=audit_path, **kwargs)
+
+                # 허용: 평범한 옵션, 다른 이름의 옵션, 비밀값 없이 쓰는 금지 옵션.
+                ok = [
+                    dict(command=[m, "-h", "127.0.0.1", "-u", "{{username}}", "-e", "SELECT 1"], env=pw),
+                    dict(command=[m, "--default-character-set=utf8mb4"], env=pw),
+                    dict(command=[m, "--system-command"], env={"HOME": "/tmp"}),
+                    # 끄는 쪽(값 없는 skip-/disable-)은 허용한다.
+                    dict(command=[m, "--SKIP-System_Command"], env=pw),
+                    dict(command=[m, "--disable-local-infile"], env=pw),
+                ]
+                for kwargs in ok:
+                    self.assertEqual(exec_with_entry(entry, audit_log_path=audit_path, **kwargs)["returncode"], 0, kwargs)
+
+            lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([l.get("error") for l in lines[:8]], ["args_denied"] * 6 + ["env_denied"] * 2)
+            self.assertTrue(all("error" not in l for l in lines[8:]))
+
+    def test_denylist_review_regressions(self):
+        """코드 리뷰에서 나온 우회 경로: 대문자 자리표시자, cwd 상대 경로, 대소문자만 바꾼 이름,
+        #! 인터프리터 심볼릭 링크·스크립트 연쇄."""
+        entry = _make_entry()
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            audit_path = d / "audit.log"
+            report = d / "report"
+            report.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            report.chmod(0o700)
+            runner = d / "runner"
+            runner.symlink_to("/bin/sh")
+            via_symlink = d / "via-symlink"
+            via_symlink.write_text(f"#!{runner}\nexit 0\n", encoding="utf-8")
+            via_symlink.chmod(0o700)
+            via_script = d / "via-script"
+            via_script.write_text(f"#!{report}\nexit 0\n", encoding="utf-8")
+            via_script.chmod(0o700)
+            pw = {"PW": "{{password}}"}
+
+            with patch.dict(os.environ, {DENIED_COMMANDS_ENV: "echo,sh"}):
+                denied = [
+                    dict(command=["echo", "{{PASSWORD}}"]),
+                    dict(command=["echo", "{{Pass}}"]),
+                    dict(command=["./report"], cwd=str(d), env=pw),
+                    dict(command=[str(via_symlink)], env=pw),
+                    dict(command=[str(via_script)], env=pw),
+                ]
+                if Path("/BIN/SH").exists():  # 대소문자 무구분 파일 시스템(macOS 기본)
+                    denied.append(dict(command=["/bin/SH", "-c", "true"], env=pw))
+                for kwargs in denied:
+                    with self.assertRaises(PermissionError, msg=kwargs):
+                        exec_with_entry(entry, audit_log_path=audit_path, **kwargs)
+
     def test_exec_injects_stdin_placeholder(self):
         entry = _make_entry()
         script = "import sys; data = sys.stdin.read(); print(len(data), data.strip())"
@@ -227,6 +403,7 @@ class ExecutorTests(unittest.TestCase):
 
 class McpServerTests(unittest.TestCase):
     def setUp(self):
+        _disable_default_denylists(self)
         self.entry = _make_entry()
         self.groups = {"DB-Dev": [self.entry]}
 

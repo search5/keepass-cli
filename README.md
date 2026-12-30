@@ -120,6 +120,27 @@ Exposes KeePass entries to MCP clients (such as Claude Code) without leaking pla
 - `get_field` blocks direct `password` retrieval.
 - `exec_with_secret` injects secrets at execution time, redacts raw/URL-encoded/Base64 secret variants and credential patterns (`private-key`, `auth-header`, optional `jwt`/`email`/`ip-address` presets and custom regexes), fails closed on oversized or binary output, and writes `0600` audit logs to `audit.log` in the app data directory.
 - Optional allowlist: set `KPASSH_ALLOWED_COMMANDS=mysql,psql,redis-cli,curl` to restrict permitted executables.
+- Denylists, built in and applied only when a secret placeholder (`{{password}}`, `{{pass}}`, `{{custom.<key>}}`, any letter case) appears in the command, env values or stdin. Without a placeholder, every command runs as usual. They apply to both `kpassh-cli exec` and `exec_with_secret`. The built-in lists are `DEFAULT_DENIED_*` in `kpassh/executor.py`. Setting an env var replaces its default, and setting it to an empty string turns that check off.
+  - `KPASSH_DENIED_COMMANDS`: command names or globs. The default covers:
+    - output, copy and transform tools (`echo`, `cat`, `tee`, `base64`, `fold`, `cut`, `grep`, `printenv`, `openssl`, `jq`, `tar`, `gzip`, ...)
+    - shells
+    - script interpreters and multi-call binaries (`python*`, `perl*`, `node`, `osascript`, `sqlite3`, `busybox`, ...)
+    - wrappers that run another command (`env`, `xargs`, `find`, `sudo`, `uv`, ...)
+    - network relays and remote shells (`nc`, `socat`, `ssh`, `rsync`)
+    - editors (`vi`, `ed`, ...)
+
+    Names are compared in lower case, so `/bin/SH` on a case-insensitive file system counts as `sh`. The check covers the executable as it will actually run: a relative path is resolved against `cwd`, and a bare name is looked up on the child's `PATH`. It also follows symlinks and `#!` interpreters, including chained scripts and symlinked interpreters, so `/tmp/report` with `#!/bin/sh` is denied as `sh`.
+  - `KPASSH_DENIED_ARGS`: forbidden long options per command, in the form `cmdglob:opt,opt;cmdglob:opt`. The default for `mysql*` covers `system-command`, `plugin-dir`, `plugin-*`, `default-auth`, `defaults-file`, `defaults-extra-file`, `defaults-group-suffix`, `pager`, `tee`, `local-infile`, `load-data-local-dir` and `telemetry-client`.
+    - Before matching, option names are normalized the way MySQL-style parsers read them: `_` and `-` are equivalent, and the `loose-`/`enable-`/`disable-`/`skip-`/`maximum-` prefixes are stripped.
+    - A bare `--skip-x` or `--disable-x` (no value) only turns the option off, so it is allowed.
+  - `KPASSH_DENIED_ENV`: environment variables the caller may not set. The default is:
+    - `PATH`
+    - `DYLD_*` and `LD_*`
+    - the mysql files and plugins: `HOME`, `MYSQL_HOME`, `MYSQL_TEST_LOGIN_FILE`, `LIBMYSQL_*` and `MYSQL_HISTFILE`
+    - start-up hooks: `PSQLRC`, `PAGER`, `PSQL_PAGER`, `EDITOR`, `VISUAL`, `LESSOPEN`, `BASH_ENV`, `ENV` and `ZDOTDIR`
+    - other tools' code hooks: `GIT_SSH_COMMAND`, `NODE_OPTIONS`, `PERL5OPT`, `PYTHONSTARTUP`, `PYTHONPATH`, `RUBYOPT` and similar
+  - Denials are written to the audit log as `command_denied`, `args_denied` or `env_denied`.
+  - Limits: the denylists are name-based. A renamed copy of a denied binary is not caught, and neither is a tool missing from the list. Text inside a query string is not inspected either. That covers `psql -c '\! ...'` and mysql's `system`/`\!` client command, which is off by default in the mysql 9.6 client (`--system-command`, default off) but may be on in older clients. `{{notes}}`, `{{url}}` and `{{host}}` are not treated as secrets. For a strict setup, set `KPASSH_ALLOWED_COMMANDS` as well.
 
 #### Register with Claude Code
 
